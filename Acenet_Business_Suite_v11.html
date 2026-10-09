@@ -11321,18 +11321,35 @@ function rejectIncentive(id){
   else renderAccIncentives();
 }
 
+// Management table: typing a % fills the ₹ amount; typing a ₹ amount fills the %.
+// Base is Net P/L (same as the Accounts screen).
+function mvCalcIncAmt(id,src){
+  const pctEl=g('mv-inc-pct-'+id),amtEl=g('mv-inc-amt-'+id);
+  if(!pctEl||!amtEl)return;
+  const e=(D.svc_incentives||[]).find(x=>x.id===id);if(!e)return;
+  const base=(e.netProfit!=null&&e.netProfit!=='')?e.netProfit:e.profit;
+  if(src==='pct'){
+    const pct=parseFloat(pctEl.value)||0;
+    amtEl.value=pct>0?(base*pct/100).toFixed(2):'';
+  }else{
+    const amt=parseFloat(amtEl.value)||0;
+    pctEl.value=(amt>0&&base)?String(parseFloat((amt/base*100).toFixed(2))):'';
+  }
+}
+
 function mgmtApproveInc(id){
   const e=(D.svc_incentives||[]).find(x=>x.id===id);if(!e)return;
   const amtEl=g('mv-inc-amt-'+id);
   const amt=parseFloat(amtEl?.value)||e.suggestedAmt||0;
+  const mvPct=parseFloat(g('mv-inc-pct-'+id)?.value)||0;
   showConfirm({
     icon:'ci-send',iconClass:'fa-check-circle',
     title:'Approve Incentive?',
     msg:'This incentive will be marked as approved and visible to Accounts.',
-    details:[{k:'Entry',v:e.no},{k:'Engineer',v:e.engineerName},{k:'P/L',v:fmt(e.profit)},{k:'Incentive Amount',v:fmt(amt)}],
+    details:[{k:'Entry',v:e.no},{k:'Engineer',v:e.engineerName},{k:'P/L',v:fmt(e.profit)},...(mvPct?[{k:'Incentive %',v:mvPct+'%'}]:[]),{k:'Incentive Amount',v:fmt(amt)}],
     btnLabel:'Approve',btnColor:'var(--green)',
     onOk:()=>{
-      e.status='approved';e.approvedAmt=amt;e.approvedBy=D.currentUser?.name||'Management';e.approvedByRole='management';e.approvedAt=new Date().toISOString();
+      e.status='approved';e.approvedAmt=amt;if(mvPct)e.suggestedPct=mvPct;e.approvedBy=D.currentUser?.name||'Management';e.approvedByRole='management';e.approvedAt=new Date().toISOString();
       saveData();renderMgmtView();
       showSuccessToast(`✓ ${e.no} approved — Incentive: ${fmt(amt)}`,'var(--green)');
     }
@@ -12181,7 +12198,7 @@ function renderMgmtView(){
       ${monthEngRows.map(r=>`<tr><td style="font-weight:700;">${esc(ymLabel(r.ym)||r.ym)}</td><td>${esc(r.eng)}</td><td>${r.count}</td><td class="amt">${fmt(r.sale)}</td><td class="amt" style="color:#7c3aed;font-weight:700;">${fmt(r.incentive)}</td></tr>`).join('')}
       </tbody></table></div>`;
 
-    const mvIncRow=(e)=>`<tr><td><strong style="color:#6d28d9;">${esc(e.no)}</strong></td><td>${e.date}</td><td>${esc(e.engineerName)}</td><td style="font-size:.95em;">${esc(e.customer)}</td><td style="font-size:.8em;">${esc(e.product||'—')}</td><td class="amt">${fmt(e.saleAmt)}</td><td class="amt">${fmt(e.purchaseAmt)}</td><td class="amt" style="font-weight:700;color:${e.profit>=0?'var(--green)':'var(--red)'};">${fmt(e.profit)}</td><td class="amt" style="font-size:.8em;">${e.expType?esc(e.expType)+' '+fmt(e.expAmt||0):'—'}</td><td class="amt" style="font-weight:700;color:${(e.netProfit||e.profit)>=0?'var(--green)':'var(--red)'};">${fmt(e.netProfit||e.profit)}</td><td class="amt" style="color:#6d28d9;">${e.status==='approved'||e.status==='settled'?fmt(e.approvedAmt||0):`<input type="number" id="mv-inc-amt-${e.id}" placeholder="₹" step="0.01" style="width:80px;padding:3px 6px;border:1.5px solid #c4b5fd;border-radius:6px;font-size:.8em;" value="${e.suggestedAmt||e.approvedAmt||''}">`}</td><td>${sbg(e.status)}</td><td><div style="display:flex;gap:4px;">${(e.status==='mgmt-review'||e.status==='pending')?`<button class="btn btn-sm" style="background:var(--green);color:#fff;padding:3px 7px;font-size:.97em;" onclick="mgmtApproveInc('${e.id}')" title="Approve"><i class="fas fa-check"></i></button><button class="btn btn-danger btn-sm" style="padding:3px 7px;font-size:.97em;" onclick="rejectIncentive('${e.id}')" title="Reject"><i class="fas fa-times"></i></button>`:''}<button class="btn btn-outline btn-sm" style="font-size:.97em;padding:3px 7px;" onclick="viewAccInc('${e.id}')"><i class="fas fa-eye"></i></button></div></td></tr>`;
+    const mvIncRow=(e)=>`<tr><td><strong style="color:#6d28d9;">${esc(e.no)}</strong></td><td>${e.date}</td><td>${esc(e.engineerName)}</td><td style="font-size:.95em;">${esc(e.customer)}</td><td style="font-size:.8em;">${esc(e.product||'—')}</td><td class="amt">${fmt(e.saleAmt)}</td><td class="amt">${fmt(e.purchaseAmt)}</td><td class="amt" style="font-weight:700;color:${e.profit>=0?'var(--green)':'var(--red)'};">${fmt(e.profit)}</td><td class="amt" style="font-size:.8em;">${e.expType?esc(e.expType)+' '+fmt(e.expAmt||0):'—'}</td><td class="amt" style="font-weight:700;color:${(e.netProfit||e.profit)>=0?'var(--green)':'var(--red)'};">${fmt(e.netProfit||e.profit)}</td><td class="amt" style="color:#6d28d9;">${e.status==='approved'||e.status==='settled'?fmt(e.approvedAmt||0):`<div style="display:flex;gap:4px;align-items:center;"><input type="number" id="mv-inc-pct-${e.id}" placeholder="%" step="0.1" min="0" max="100" title="Incentive %" style="width:58px;padding:3px 6px;border:1.5px solid #c4b5fd;border-radius:6px;font-size:.8em;" value="${e.suggestedPct||''}" oninput="mvCalcIncAmt('${e.id}','pct')"><input type="number" id="mv-inc-amt-${e.id}" placeholder="₹" step="0.01" title="Incentive amount" style="width:80px;padding:3px 6px;border:1.5px solid #c4b5fd;border-radius:6px;font-size:.8em;" value="${e.suggestedAmt||e.approvedAmt||''}" oninput="mvCalcIncAmt('${e.id}','amt')"></div>`}</td><td>${sbg(e.status)}</td><td><div style="display:flex;gap:4px;">${(e.status==='mgmt-review'||e.status==='pending')?`<button class="btn btn-sm" style="background:var(--green);color:#fff;padding:3px 7px;font-size:.97em;" onclick="mgmtApproveInc('${e.id}')" title="Approve"><i class="fas fa-check"></i></button><button class="btn btn-danger btn-sm" style="padding:3px 7px;font-size:.97em;" onclick="rejectIncentive('${e.id}')" title="Reject"><i class="fas fa-times"></i></button>`:''}<button class="btn btn-outline btn-sm" style="font-size:.97em;padding:3px 7px;" onclick="viewAccInc('${e.id}')"><i class="fas fa-eye"></i></button></div></td></tr>`;
     const mvIncTable=(rows)=>!rows.length?'<div class="empty" style="padding:18px;"><p style="font-size:.85em;">None</p></div>':
       `<div class="tw"><table><thead><tr><th>Entry No</th><th>Date</th><th>Engineer</th><th>Customer</th><th>Product</th><th>Sale</th><th>Purchase</th><th>P/L</th><th>Expense</th><th>Net P/L</th><th>Incentive</th><th>Status</th><th></th></tr></thead><tbody>
       ${rows.map(mvIncRow).join('')}
