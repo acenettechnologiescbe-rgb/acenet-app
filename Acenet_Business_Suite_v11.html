@@ -3320,6 +3320,10 @@ function _initFirestore(){
     // Avoid double-init if already done
     if(!firebase.apps.length) firebase.initializeApp(FIREBASE_CONFIG);
     _db = firebase.firestore();
+    // Some networks (office firewalls, antivirus, proxies) let normal websites load but block
+    // Firestore's streaming connection. Auto-detect lets the SDK fall back to plain
+    // long-polling HTTP when streaming is blocked. Must be set before first use.
+    try{ _db.settings({experimentalAutoDetectLongPolling:true, merge:true}); }catch(e){ console.warn('Firestore settings:', e.message); }
     _fbReady = true;
     // Show sync indicator on login page while connecting
     const syncEl=g('loginSyncStatus');if(syncEl)syncEl.style.display='block';
@@ -3327,9 +3331,12 @@ function _initFirestore(){
     // Offline persistence so the app works without internet
     _db.enablePersistence({synchronizeTabs:true}).catch(()=>{});
     // Real-time listener — pushes remote changes to all open tabs instantly
-    _db.collection('acenet').doc('appdata').onSnapshot(snap => {
-      if(!snap.exists) return;
-      const remote = snap.data();
+    // (Data is now stored across several small documents in the FS_COL collection — see the
+    // "SHARDED CLOUD STORAGE" section — so this listens to the whole collection.)
+    _db.collection(FS_COL).onSnapshot(qs => {
+      const asm = _fsAssemble(qs);
+      if(!asm.exists) return;
+      const remote = asm.remote;
       const keys = ['pl_bills','pl_ledger','pl_customers','pl_materials',
                     'ac_invoices','ac_payments','ac_advances','ac_customers',
                     'orders','svc_calls','svc_conveyance','svc_conv_advances',
@@ -3378,6 +3385,8 @@ function _initFirestore(){
     }, err => {
       // Listener error (e.g. permissions) — log silently
       console.warn('Firestore listener error:', err.message);
+      window._lastFbError = {code: err.code, message: err.message, at: new Date().toISOString()};
+      try{ showFirebaseError(err); }catch(e){}
     });
   } catch(err) {
     console.warn('Firebase init error:', err.message);
@@ -3492,29 +3501,41 @@ async function loadData(){
   // Then try to pull the latest snapshot from Firestore
   if(_fbReady && _db){
     try {
-      const snap = await _db.collection('acenet').doc('appdata').get();
-      if(snap.exists){
-        const remote = snap.data();
-        const keys = ['pl_bills','pl_ledger','pl_customers','pl_materials',
-                      'ac_invoices','ac_payments','ac_advances','ac_customers',
-                      'orders','svc_calls','svc_conveyance','svc_conv_advances',
-                      'svc_incentives','mkt_sent_reports','users','messages','stock_items','stock_txns','salary_advances','hsn_learned_map','doc_seq','amc_contracts'];
+      // Keep a copy of what this browser had stored locally, so entries that were saved
+      // here but never reached the cloud (e.g. while cloud saving was failing) can be recovered.
+      const localCopy = {};
+      ID_ARRAY_KEYS.forEach(k => { localCopy[k] = _deepClone(D[k]); });
+
+      let asm = await _fsFetchAll();
+      if(!asm.exists){
+        // Nothing in the new layout yet: copy the old single-document data across (first run
+        // after upgrading), or create the default users on a brand-new database.
+        asm = await _fsMigrateOrInit();
+      }
+      if(asm.exists){
+        const remote = asm.remote;
+        const keys = ID_ARRAY_KEYS.concat(['hsn_learned_map','doc_seq']);
         keys.forEach(k => { if(remote[k] !== undefined) D[k] = remote[k]; });
         // Remember exactly what the server had at load time. saveData() compares
         // against this "baseline" later to figure out what *this tab* actually
-        // changed, instead of blindly overwriting the whole shared document.
+        // changed, instead of blindly overwriting the shared data.
         window._syncedSnapshot = _deepClone(remote);
         window._lastSyncedAt = new Date();
         console.log('✅ Data loaded from Firestore');
-      } else {
-        // First run — push default users to Firestore
-        await _db.collection('acenet').doc('appdata').set({ users: DEF_USERS, _lastNotify: 'init' });
-        window._syncedSnapshot = { users: DEF_USERS };
-        window._lastSyncedAt = new Date();
-        console.log('✅ First run — default users saved to Firestore');
+        // Re-add any brand-new entries made on this computer after the last successful
+        // cloud save, then push them up.
+        const recovered = _fsRecoverUnsynced(localCopy, remote);
+        if(recovered > 0){
+          console.log('♻️ Recovered '+recovered+' unsynced entr'+(recovered===1?'y':'ies')+' from this computer');
+          setTimeout(async ()=>{
+            await saveData('recovered');
+            try{ showSuccessToast('♻️ '+recovered+' entr'+(recovered===1?'y':'ies')+' saved on this computer were recovered and sent to the cloud.', 'var(--green)'); }catch(e){}
+          }, 1500);
+        }
       }
     } catch(err) {
       console.warn('Firestore read failed, using localStorage data:', err);
+      window._lastFbError = {code: err && err.code, message: err && err.message, at: new Date().toISOString()};
     }
   }
 }
@@ -3545,18 +3566,158 @@ const ID_ARRAY_KEYS = ['pl_bills','pl_ledger','pl_customers','pl_materials',
 
 function _deepClone(obj){ try{ return obj===undefined?undefined:JSON.parse(JSON.stringify(obj)); }catch(e){ return obj; } }
 
+// ════════════════════════════════════════════════════════════════
+// SHARDED CLOUD STORAGE
+// ────────────────────────────────────────────────────────────────
+// Firestore rejects any single document larger than 1 MiB. Everything used to live in ONE
+// document (acenet/appdata), which finally hit that ceiling — from then on every save failed
+// with "Document ... cannot be written because its size exceeds the maximum allowed size".
+//
+// Data now lives in the FS_COL collection, one document per list (and extra "chunk" documents
+// when a single list grows past ~350 KB):
+//   <key>        {k, i:0, n:<chunk count>, items:[...]}   e.g.  ac_invoices
+//   <key>__1 …   {k, i:1, n,               items:[...]}   further chunks of the same list
+//   hsn_learned_map {m:{...}}      _meta {doc_seq, _lastNotify, _savedAt, _savedBy}
+// The old acenet/appdata document is left untouched as a backup and is copied across
+// automatically the first time the app starts.
+// ════════════════════════════════════════════════════════════════
+const FS_COL = 'acenet_v2';
+const FS_CHUNK_BYTES = 350*1024;   // target size of one chunk document (JSON bytes)
+const FS_ITEM_LIMIT  = 900*1024;   // a single record bigger than this can never be stored
+
+function _fsDocId(k,i){ return i ? k+'__'+i : k; }
+function _fsBytes(v){ return new TextEncoder().encode(JSON.stringify(v)).length; }
+
+// Split a list into chunks that each stay comfortably under Firestore's 1 MiB limit.
+function _fsChunk(items){
+  const out=[]; let cur=[], size=0;
+  (items||[]).forEach(it=>{
+    const b=_fsBytes(it)+1;
+    if(b>FS_ITEM_LIMIT){
+      const e=new Error('A single record is larger than 900 KB and cannot be stored in the cloud');
+      e.code='item-too-large'; throw e;
+    }
+    if(cur.length && size+b>FS_CHUNK_BYTES){ out.push(cur); cur=[]; size=0; }
+    cur.push(it); size+=b;
+  });
+  out.push(cur);                       // always at least one chunk (may be empty)
+  return out;
+}
+
+// Rebuild the familiar {key: [...], doc_seq, _savedAt …} object from a collection snapshot.
+function _fsAssemble(qs){
+  const remote={}, parts={}; let exists=false;
+  qs.forEach(d=>{
+    exists=true;
+    const x=d.data()||{}, id=d.id;
+    if(id==='_meta'){
+      if(x.doc_seq) remote.doc_seq=x.doc_seq;
+      remote._lastNotify=x._lastNotify; remote._savedAt=x._savedAt; remote._savedBy=x._savedBy;
+    } else if(id==='hsn_learned_map'){
+      remote.hsn_learned_map=x.m||{};
+    } else if(x.k){
+      (parts[x.k]=parts[x.k]||[]).push([x.i||0, x.items||[]]);
+    }
+  });
+  Object.keys(parts).forEach(k=>{
+    remote[k]=parts[k].sort((a,b)=>a[0]-b[0]).reduce((acc,p)=>acc.concat(p[1]),[]);
+  });
+  return {exists, remote};
+}
+
+async function _fsFetchAll(source){
+  const qs = await _db.collection(FS_COL).get(source ? {source} : undefined);
+  return _fsAssemble(qs);
+}
+
+// Fetch just one list (cheap) — used by the login retry and the customer acknowledgement page.
+// Falls back to the old single document until the data has been migrated.
+async function _fsFetchKey(k){
+  const qs = await _db.collection(FS_COL).where('k','==',k).get();
+  if(!qs.empty){
+    const parts=[]; qs.forEach(d=>{ const x=d.data(); parts.push([x.i||0, x.items||[]]); });
+    return parts.sort((a,b)=>a[0]-b[0]).reduce((acc,p)=>acc.concat(p[1]),[]);
+  }
+  try{
+    const legacy = await _db.collection('acenet').doc('appdata').get();
+    if(legacy.exists && Array.isArray(legacy.data()[k])) return legacy.data()[k];
+  }catch(e){}
+  return null;
+}
+
+// Write a complete data set into the collection inside a transaction.
+function _fsWriteAll(tx, src, notify){
+  const col=_db.collection(FS_COL);
+  ID_ARRAY_KEYS.forEach(k=>{
+    const arr = Array.isArray(src[k]) ? _deepClone(src[k]) : [];
+    const chunks=_fsChunk(arr);
+    chunks.forEach((items,i)=>tx.set(col.doc(_fsDocId(k,i)),{k,i,n:chunks.length,items}));
+  });
+  tx.set(col.doc('hsn_learned_map'),{m:_deepClone(src.hsn_learned_map||{})});
+  tx.set(col.doc('_meta'),{
+    doc_seq: src.doc_seq || {quotation:0,po:0},
+    _lastNotify: notify,
+    _savedAt: src._savedAt || new Date().toISOString(),   // keep the old save time: used for recovery
+    _savedBy: src._savedBy || 'system'
+  });
+}
+
+// First start after the upgrade: copy acenet/appdata into the new layout (or create defaults).
+// Done in a transaction that backs off if another device already did it, so it can never
+// overwrite newer data.
+async function _fsMigrateOrInit(){
+  const legacy = await _db.collection('acenet').doc('appdata').get();
+  const src = legacy.exists ? legacy.data() : { users: DEF_USERS, _lastNotify: 'init' };
+  await _db.runTransaction(async tx=>{
+    const m = await tx.get(_db.collection(FS_COL).doc('_meta'));
+    if(m.exists) return;
+    _fsWriteAll(tx, src, legacy.exists ? 'migrated' : 'init');
+  });
+  console.log(legacy.exists ? '✅ Cloud data migrated to the new multi-document layout' : '✅ First run — default users saved to Firestore');
+  return _fsFetchAll();
+}
+
+// Entries created on THIS computer after the last successful cloud save never reached the
+// cloud. Record ids are 'x'+timestamp, so they can be spotted safely: new, not in the cloud
+// copy, and newer than the cloud's last save (so they cannot be something another user deleted).
+function _fsRecoverUnsynced(localCopy, remote){
+  const cutoff = Date.parse(remote._savedAt) || 0;
+  if(!cutoff) return 0;
+  let n=0;
+  ID_ARRAY_KEYS.forEach(k=>{
+    if(k==='users') return;
+    const loc=localCopy[k];
+    if(!Array.isArray(loc) || !Array.isArray(D[k])) return;
+    const have=new Set((remote[k]||[]).map(x=>x&&x.id).filter(v=>v!=null));
+    loc.forEach(it=>{
+      if(!it || typeof it!=='object' || it.id==null) return;
+      const m=/^x(\d{12,13})/.exec(String(it.id));
+      if(m && Number(m[1])>cutoff && !have.has(it.id)){ D[k].push(it); n++; }
+    });
+  });
+  return n;
+}
+
 // Merge one array-of-records field (matched by .id) using 3-way comparison:
 //   baseline = what the server had the last time this tab synced
 //   local    = what this tab has right now (may include local edits/deletes/adds)
 //   remote   = the freshest copy just read from the server (may include other users' changes)
+// Identity of one list entry: records are matched by .id; plain text entries (e.g. the
+// marketing customer / material name lists) are matched by their text value, so they are
+// no longer silently dropped on save.
+function _recKey(x){
+  if(x==null) return null;
+  if(typeof x==='object') return x.id!=null ? 'id:'+x.id : null;
+  return typeof x+':'+x;
+}
 function mergeArrayField(remote, baseline, local){
   remote   = Array.isArray(remote)   ? remote   : [];
   baseline = Array.isArray(baseline) ? baseline : [];
   local    = Array.isArray(local)    ? local    : [];
 
-  const baseMap   = new Map(baseline.filter(x=>x&&x.id!=null).map(x=>[x.id,x]));
-  const localMap  = new Map(local.filter(x=>x&&x.id!=null).map(x=>[x.id,x]));
-  const remoteMap = new Map(remote.filter(x=>x&&x.id!=null).map(x=>[x.id,x]));
+  const baseMap   = new Map(baseline.filter(x=>_recKey(x)!=null).map(x=>[_recKey(x),x]));
+  const localMap  = new Map(local.filter(x=>_recKey(x)!=null).map(x=>[_recKey(x),x]));
+  const remoteMap = new Map(remote.filter(x=>_recKey(x)!=null).map(x=>[_recKey(x),x]));
 
   const result = new Map(remoteMap); // start from the freshest server state
 
@@ -3581,8 +3742,8 @@ function mergeArrayField(remote, baseline, local){
 
   // Preserve a stable order: remote order first, then any brand-new local items
   const order=[]; const seen=new Set();
-  remote.forEach(item=>{ if(item&&item.id!=null&&!seen.has(item.id)&&result.has(item.id)){order.push(item.id);seen.add(item.id);} });
-  local.forEach(item=>{ if(item&&item.id!=null&&!seen.has(item.id)&&result.has(item.id)){order.push(item.id);seen.add(item.id);} });
+  remote.forEach(item=>{ const kk=_recKey(item); if(kk!=null&&!seen.has(kk)&&result.has(kk)){order.push(kk);seen.add(kk);} });
+  local.forEach(item=>{ const kk=_recKey(item); if(kk!=null&&!seen.has(kk)&&result.has(kk)){order.push(kk);seen.add(kk);} });
   return order.map(id=>result.get(id));
 }
 
@@ -3645,35 +3806,95 @@ async function saveData(notifyType){
   // moment can't stomp on each other (see MERGE-SAFE SYNC HELPERS above).
   if(_fbReady && _db){
     try {
-      const ref = _db.collection('acenet').doc('appdata');
+      const col = _db.collection(FS_COL);
       const baseline = window._syncedSnapshot || {};
+      // Only the lists this tab actually changed are read and written. (Writing everything on
+      // every save is what pushed the old single document past Firestore's 1 MiB limit.)
+      const same = (a,b) => JSON.stringify(a===undefined?null:a) === JSON.stringify(b===undefined?null:b);
+      const changedKeys = ID_ARRAY_KEYS.filter(k => !same(D[k]||[], baseline[k]||[]));
+      const hsnChanged  = !same(D.hsn_learned_map||{}, baseline.hsn_learned_map||{});
       let merged = null;
-      await _db.runTransaction(async (tx) => {
-        const snap = await tx.get(ref);
-        const remote = snap.exists ? snap.data() : {};
-        merged = {};
-        ID_ARRAY_KEYS.forEach(k=>{
-          merged[k] = mergeArrayField(remote[k], baseline[k], D[k]);
+
+      const _runMergeTx = () => _db.runTransaction(async (tx) => {
+        merged = {arrays:{}};
+        // ── READS (must all happen before any write) ──
+        const metaSnap = await tx.get(col.doc('_meta'));
+        const remoteMeta = metaSnap.exists ? metaSnap.data() : {};
+        const firstSnaps = await Promise.all(changedKeys.map(k=>tx.get(col.doc(k))));
+        const remoteChunks = {};      // key -> [chunk data | null, …]
+        const extra = [];
+        changedKeys.forEach((k,idx)=>{
+          const s = firstSnaps[idx];
+          const n = s.exists ? (s.data().n || 1) : 0;
+          remoteChunks[k] = n ? [s.data()] : [];
+          for(let i=1;i<n;i++) extra.push({k,i,p:tx.get(col.doc(_fsDocId(k,i)))});
         });
-        merged.hsn_learned_map = mergeMapField(remote.hsn_learned_map, baseline.hsn_learned_map, D.hsn_learned_map);
-        merged.doc_seq         = mergeDocSeq(remote.doc_seq, D.doc_seq);
-        merged._lastNotify = notifyType || 'sync';
-        merged._savedAt    = new Date().toISOString();
-        merged._savedBy    = D.currentUser?.name || 'system';
-        tx.set(ref, merged);
+        const extraSnaps = await Promise.all(extra.map(e=>e.p));
+        extra.forEach((e,j)=>{ remoteChunks[e.k][e.i] = extraSnaps[j].exists ? extraSnaps[j].data() : null; });
+        const hsnSnap = hsnChanged ? await tx.get(col.doc('hsn_learned_map')) : null;
+
+        // ── MERGE + WRITES ──
+        changedKeys.forEach(k=>{
+          const old = remoteChunks[k];
+          const remoteItems = old.reduce((acc,c)=>acc.concat((c&&c.items)||[]),[]);
+          const mergedArr = _deepClone(mergeArrayField(remoteItems, baseline[k], D[k]));
+          merged.arrays[k] = mergedArr;
+          const chunks = _fsChunk(mergedArr);
+          chunks.forEach((items,i)=>{
+            const o = old[i];
+            if(!o || o.n!==chunks.length || JSON.stringify(o.items||[])!==JSON.stringify(items)){
+              tx.set(col.doc(_fsDocId(k,i)), {k, i, n:chunks.length, items});
+            }
+          });
+          for(let i=chunks.length;i<old.length;i++){ if(old[i]) tx.delete(col.doc(_fsDocId(k,i))); }
+        });
+        if(hsnChanged){
+          const remoteHsn = hsnSnap.exists ? (hsnSnap.data().m||{}) : {};
+          merged.hsn = mergeMapField(remoteHsn, baseline.hsn_learned_map, D.hsn_learned_map);
+          tx.set(col.doc('hsn_learned_map'), {m: merged.hsn});
+        }
+        merged.doc_seq = mergeDocSeq(remoteMeta.doc_seq, D.doc_seq);
+        merged.meta = {
+          doc_seq: merged.doc_seq,
+          _lastNotify: notifyType || 'sync',
+          _savedAt: new Date().toISOString(),
+          _savedBy: D.currentUser?.name || 'system'
+        };
+        tx.set(col.doc('_meta'), merged.meta);
       });
+      // Retry a couple of times on temporary network problems before giving up
+      const _transient = c => ['unavailable','deadline-exceeded','aborted','internal','cancelled'].includes(c);
+      let _attempt = 0;
+      for(;;){
+        try { await _runMergeTx(); break; }
+        catch(txErr){
+          if(++_attempt >= 3 || !_transient(txErr && txErr.code)) throw txErr;
+          await new Promise(r=>setTimeout(r, 800*_attempt));
+        }
+      }
       // Pull the merged result straight back into this tab so it immediately
       // reflects anything another user added/changed at the same time.
       if(merged){
-        ID_ARRAY_KEYS.forEach(k=>{ D[k] = merged[k]; });
-        D.hsn_learned_map = merged.hsn_learned_map;
-        D.doc_seq         = merged.doc_seq;
-        window._syncedSnapshot = _deepClone(merged);
+        window._syncedSnapshot = window._syncedSnapshot || {};
+        changedKeys.forEach(k=>{
+          D[k] = merged.arrays[k];
+          window._syncedSnapshot[k] = _deepClone(merged.arrays[k]);
+        });
+        if(hsnChanged){
+          D.hsn_learned_map = merged.hsn;
+          window._syncedSnapshot.hsn_learned_map = _deepClone(merged.hsn);
+        }
+        D.doc_seq = merged.doc_seq;
+        window._syncedSnapshot.doc_seq = _deepClone(merged.doc_seq);
+        window._syncedSnapshot._savedAt = merged.meta._savedAt;
+        window._syncedSnapshot._savedBy = merged.meta._savedBy;
+        window._syncedSnapshot._lastNotify = merged.meta._lastNotify;
         window._lastSyncedAt = new Date();
       }
     } catch(err) {
       console.warn('Firestore write failed, data saved locally only:', err);
-      showFirebaseError();
+      window._lastFbError = {code: err && err.code, message: err && err.message, at: new Date().toISOString()};
+      showFirebaseError(err);
     }
   }
 
@@ -3706,9 +3927,9 @@ async function manualSyncNow(btn){
         setTimeout(()=>{clearInterval(iv);res();},8000);
       });
     }
-    const snap = await _db.collection('acenet').doc('appdata').get({source:'server'});
-    if(snap.exists){
-      const remote = snap.data();
+    const asm = await _fsFetchAll('server');
+    if(asm.exists){
+      const remote = asm.remote;
       const keys = ['pl_bills','pl_ledger','pl_customers','pl_materials',
                     'ac_invoices','ac_payments','ac_advances','ac_customers',
                     'orders','svc_calls','svc_conveyance','svc_conv_advances',
@@ -3734,18 +3955,39 @@ async function manualSyncNow(btn){
 }
 
 // Shows a small non-blocking warning when Firestore is unreachable
-function showFirebaseError(){
+// Turns a Firestore error into a plain-language reason so the real cause is visible
+function _fbErrReason(err){
+  const code = (err && err.code) || '';
+  const msg  = String((err && err.message) || '');
+  if(code==='item-too-large') return 'One record is too large for the cloud (over 900 KB)';
+  if(/exceeds the maximum size|too large|payload/i.test(msg)) return 'A cloud document is too large (1 MB limit reached)';
+  switch(code){
+    case 'permission-denied':   return 'Permission denied — publish the updated Firestore rules (acenet_v2)';
+    case 'resource-exhausted':  return 'Firebase daily quota used up — resets at midnight Pacific time';
+    case 'unavailable':         return 'Cannot reach Firestore — network/firewall may be blocking it';
+    case 'deadline-exceeded':   return 'Firestore timed out — slow or blocked connection';
+    case 'failed-precondition': return 'Firestore not ready (offline or database not set up)';
+    case 'unauthenticated':     return 'API key rejected — check Firebase config';
+    case 'not-found':           return 'Firestore database not found for this project';
+    case 'invalid-argument':    return 'Firestore rejected the data (invalid or too large)';
+  }
+  return code ? 'Error: '+code : 'Unknown error';
+}
+
+function showFirebaseError(err){
   let t = document.getElementById('_fbErrToast');
   if(!t){
     t = document.createElement('div');
     t.id = '_fbErrToast';
-    t.style.cssText = 'position:fixed;bottom:70px;left:50%;transform:translateX(-50%);background:#fef2f2;border:1.5px solid #fca5a5;color:#dc2626;padding:9px 18px;border-radius:10px;font-size:.8em;font-weight:600;z-index:9999;box-shadow:0 4px 16px rgba(0,0,0,.15);';
-    t.innerHTML = '<i class="fas fa-wifi" style="margin-right:6px;"></i>Cloud save failed — data saved locally. Will sync when online.';
+    t.style.cssText = 'position:fixed;bottom:70px;left:50%;transform:translateX(-50%);background:#fef2f2;border:1.5px solid #fca5a5;color:#dc2626;padding:9px 18px;border-radius:10px;font-size:.8em;font-weight:600;z-index:9999;box-shadow:0 4px 16px rgba(0,0,0,.15);max-width:92vw;text-align:center;';
     document.body.appendChild(t);
   }
+  const reason = err ? _fbErrReason(err) : '';
+  t.innerHTML = '<i class="fas fa-wifi" style="margin-right:6px;"></i>Cloud save failed — data saved locally. Will sync when online.'
+    + (reason ? '<div style="font-weight:500;font-size:.92em;margin-top:3px;">'+esc(reason)+'</div>' : '');
   t.style.display = 'block';
   clearTimeout(t._t);
-  t._t = setTimeout(() => { t.style.display = 'none'; }, 4000);
+  t._t = setTimeout(() => { t.style.display = 'none'; }, reason ? 10000 : 4000);
 }
 
 function flashSaved(){const e=g('saveInd');e.classList.add('on');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('on'),2200);}
@@ -3820,10 +4062,10 @@ function doLogin(){
       const btn=g('loginBtn');if(btn)btn.disabled=true;
       const errEl=g('loginErr');
       if(errEl){errEl.classList.remove('show');errEl.innerHTML='<i class="fas fa-spinner fa-spin"></i> Verifying…';}
-      _db.collection('acenet').doc('appdata').get().then(snap=>{
+      _fsFetchKey('users').then(freshUsers=>{
         if(btn)btn.disabled=false;
-        if(snap.exists && snap.data().users){
-          D.users=snap.data().users;
+        if(freshUsers && freshUsers.length){
+          D.users=freshUsers;
           localStorage.setItem('ac_users',JSON.stringify(D.users));
           const fresh=D.users.find(x=>x.username===u&&x.password===p&&x.active!==false);
           if(fresh){
@@ -8400,8 +8642,8 @@ async function showAckPage(callId){
       await new Promise(r=>setTimeout(r,300));
       if(_fbReady && _db){
         try{
-          const snap=await _db.collection('acenet').doc('appdata').get();
-          if(snap.exists && snap.data().svc_calls) D.svc_calls=snap.data().svc_calls;
+          const freshCalls=await _fsFetchKey('svc_calls');
+          if(freshCalls) D.svc_calls=freshCalls;
         }catch(e){}
       }
       c=D.svc_calls.find(x=>x.id===callId);
@@ -11767,6 +12009,13 @@ function doFYReset(){
     }
   };
   if(!D.fy_archives)D.fy_archives=[];
+  // A cloud record cannot exceed ~900 KB. If this year's full data is bigger than that, keep only the
+  // summary in the app; the complete backup file was already downloaded in step 1 above.
+  if(_fsBytes(archive) > 800*1024){
+    archive.data = null;
+    archive.dataOmitted = true;
+    setTimeout(()=>alert('Note: this year\'s data is too large to keep a full copy inside the app.\n\nThe summary was archived, and the FULL backup file was downloaded to this computer — please keep that file safe.'),300);
+  }
   D.fy_archives.push(archive);
 
   // 3. Clear operational data (keep masters)
