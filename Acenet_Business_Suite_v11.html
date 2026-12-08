@@ -6715,9 +6715,8 @@ function exportConvReport(){
   D.svc_conveyance.forEach(c=>{
     const legs=(typeof convClaimLegs==='function'?convClaimLegs(c):(c.items||[]));
     legs.forEach(l=>{
-      const km=parseFloat(l.km)||0,rate=parseFloat(l.rate)||0;
-      const amt=km>0&&rate>0?km*rate:rate;
-      legRows.push({'Claim ID':c.no,'Date':legActualDate(c,l),'Engineer':c.engineer,'From':l.from||'','To':l.to||'','Mode':l.mode||'','KM':km||'','Rate/KM (₹)':rate?rate.toFixed(2):'','Leg Amount (₹)':amt.toFixed(2)});
+      const a=convLegAmts(l);
+      legRows.push({'Claim ID':c.no,'Date':legActualDate(c,l),'Engineer':c.engineer,'From':l.from||'','To':l.to||'','Mode':l.mode||'','KM':a.km||'','Rate/KM (₹)':a.rate?a.rate.toFixed(2):'','Travel (₹)':a.travel.toFixed(2),'Food (₹)':a.food.toFixed(2),'Other (₹)':a.other.toFixed(2),'Leg Total (₹)':a.total.toFixed(2),'Remarks':l.remarks||''});
     });
   });
   xlsxExport([{name:'Conveyance Claims',rows},{name:'Travel Log (Audit)',rows:legRows},{name:'Advance Requests',rows:D.svc_conv_advances.map(a=>({'Adv ID':a.no,'Date':a.date,'Engineer':a.engineer,'Amount (₹)':a.amount.toFixed(2),'Purpose':a.purpose||'','Call Ref':a.callRef||'','Status':a.status,'Approved By':a.approvedBy||''}))}],'acenet_conveyance_'+today());
@@ -6794,8 +6793,35 @@ function getConvRptFiltered(){
 // Builds a per-leg summary of a conveyance claim's route/mode/km — used across the
 // on-screen report, print report and Excel export so auditors can see exactly which
 // mode of travel and how many kilometers (and the per-km rate) were claimed on each leg.
+// Each leg also carries the Food/Allowance, Other expense and Remarks the engineer typed on that leg.
+// Older claims were generated before those were stored per leg (only the claim totals were kept), so
+// for those the details are looked up from the original service call / order, leg by leg in order.
 function convClaimLegs(c){
-  return (c.items&&c.items.length)?c.items:[];
+  const items=(c.items&&c.items.length)?c.items:((c.legs&&c.legs.length)?c.legs:[]);
+  const seen={};
+  return items.map(l=>{
+    if(!l||l.food!==undefined||l.other!==undefined||l.remarks!==undefined) return l;
+    const key=l.callNo; if(!key) return l;
+    const idx=seen[key]=(seen[key]===undefined?0:seen[key]+1);
+    let src=null;
+    const sc=(D.svc_calls||[]).find(x=>x.no===key);
+    if(sc){
+      if(sc.convRows&&sc.convRows.length) src=sc.convRows[idx];
+      else if(idx===0) src={food:sc.convFood,other:sc.convOther,remarks:sc.convRemarks};
+    } else {
+      const ord=(D.orders||[]).find(o=>o.orderNo===key);
+      if(ord&&ord.convLegs) src=ord.convLegs[idx];
+    }
+    if(!src) return l;
+    return Object.assign({},l,{food:parseFloat(src.food)||0,other:parseFloat(src.other)||0,remarks:src.remarks||''});
+  });
+}
+// Travel / food / other / total for one leg
+function convLegAmts(l){
+  const km=parseFloat(l.km)||0,rate=parseFloat(l.rate)||0;
+  const travel=km>0&&rate>0?km*rate:rate;
+  const food=parseFloat(l.food)||0,other=parseFloat(l.other)||0;
+  return {km,rate,travel,food,other,total:travel+food+other};
 }
 // Each leg records which service call (or order) it came from via l.callNo — but not its own
 // date, so reports were falling back to the claim's creation date for every single leg, even
@@ -6814,14 +6840,18 @@ function convRouteSummary(c,forHtml){
   const legs=convClaimLegs(c);
   if(!legs.length) return forHtml?'<span style="color:var(--ink3);">—</span>':'—';
   const parts=legs.map(l=>{
-    const km=parseFloat(l.km)||0,rate=parseFloat(l.rate)||0;
-    const amt=km>0&&rate>0?km*rate:rate;
+    const a=convLegAmts(l),km=a.km,rate=a.rate,amt=a.travel;
     const route=`${l.from||'—'} → ${l.to||'—'}`;
     const kmTxt=km>0?`${km}km${rate>0?' × ₹'+rate+'/km':''}`:(rate>0?`₹${rate} flat`:'—');
+    const extra=[];
+    if(a.food>0) extra.push(`Food ${fmt(a.food)}`);
+    if(a.other>0) extra.push(`Other ${fmt(a.other)}`);
+    if(l.remarks) extra.push(`“${l.remarks}”`);
     if(forHtml){
-      return `<div style="white-space:nowrap;font-size:.85em;">${esc(route)} <span style="color:var(--ink3);">· ${esc(l.mode||'—')} · ${kmTxt} = <strong>${fmt(amt)}</strong></span></div>`;
+      const ex=extra.length?`<div style="white-space:normal;font-size:.82em;color:var(--amber,#b45309);margin:0 0 3px 10px;max-width:520px;">↳ ${extra.map(esc).join(' · ')}</div>`:'';
+      return `<div style="white-space:nowrap;font-size:.85em;">${esc(route)} <span style="color:var(--ink3);">· ${esc(l.mode||'—')} · ${kmTxt} = <strong>${fmt(amt)}</strong></span></div>${ex}`;
     }
-    return `${route} (${l.mode||'—'}, ${kmTxt} = ${fmt(amt)})`;
+    return `${route} (${l.mode||'—'}, ${kmTxt} = ${fmt(amt)}${extra.length?'; '+extra.join('; '):''})`;
   });
   return forHtml?parts.join(''):parts.join(' | ');
 }
@@ -6987,13 +7017,14 @@ function printConvReport(){
   // Detailed per-leg travel log — mode of travel, kilometers and per-km rate for each leg of
   // each claim, so the report is complete enough to submit for auditing.
   const legRows=[];
+  const legTot={travel:0,food:0,other:0,total:0};
   data.forEach(c=>{
     const legs=convClaimLegs(c);
-    if(!legs.length){legRows.push(`<tr><td>${esc(c.no)}</td><td>${c.date}</td><td>${esc(c.engineer)}</td><td colspan="6" style="color:#94a3b8;">No itemized legs recorded for this claim</td></tr>`);return;}
+    if(!legs.length){legRows.push(`<tr><td>${esc(c.no)}</td><td>${c.date}</td><td>${esc(c.engineer)}</td><td colspan="9" style="color:#94a3b8;">No itemized legs recorded for this claim</td></tr>`);return;}
     legs.forEach((l,i)=>{
-      const km=parseFloat(l.km)||0,rate=parseFloat(l.rate)||0;
-      const amt=km>0&&rate>0?km*rate:rate;
-      legRows.push(`<tr><td>${esc(c.no)}</td><td>${legActualDate(c,l)}</td><td>${esc(c.engineer)}</td><td>${esc(l.from||'—')}</td><td>${esc(l.to||'—')}</td><td>${esc(l.mode||'—')}</td><td style="text-align:right;">${km||'—'}</td><td style="text-align:right;">${rate?fmt(rate):'—'}</td><td style="text-align:right;font-weight:700;">${fmt(amt)}</td></tr>`);
+      const a=convLegAmts(l);
+      legTot.travel+=a.travel;legTot.food+=a.food;legTot.other+=a.other;legTot.total+=a.total;
+      legRows.push(`<tr><td>${esc(c.no)}</td><td>${legActualDate(c,l)}</td><td>${esc(c.engineer)}</td><td>${esc(l.from||'—')}</td><td>${esc(l.to||'—')}</td><td>${esc(l.mode||'—')}</td><td style="text-align:right;">${a.km||'—'}</td><td style="text-align:right;">${a.rate?fmt(a.rate):'—'}</td><td style="text-align:right;">${fmt(a.travel)}</td><td style="text-align:right;">${a.food?fmt(a.food):'—'}</td><td style="text-align:right;">${a.other?fmt(a.other):'—'}</td><td style="text-align:right;font-weight:700;">${fmt(a.total)}</td><td>${esc(l.remarks||'')}</td></tr>`);
     });
   });
   openPrintWindow('Conveyance Claims Report',`
@@ -7004,9 +7035,9 @@ function printConvReport(){
     <tfoot><tr style="background:#e0f2fe;"><td colspan="5" style="font-weight:700;padding:7px 9px;">TOTAL</td><td style="text-align:right;font-weight:700;">${fmt(totalTravel)}</td><td style="text-align:right;font-weight:700;">${fmt(totalFood)}</td><td style="text-align:right;font-weight:700;">${fmt(totalOther)}</td><td style="text-align:right;font-weight:800;">${fmt(totalAmt)}</td><td colspan="2"></td></tr></tfoot>
     </table>
     <p style="font-size:11px;font-weight:700;margin:16px 0 6px;">Detailed Travel Log — Mode &amp; Kilometers (for Audit)</p>
-    <table><thead><tr><th>Claim No</th><th>Date</th><th>Engineer</th><th>From</th><th>To</th><th>Mode</th><th>KM</th><th>Rate/KM</th><th>Leg Amount</th></tr></thead>
-    <tbody>${legRows.join('')||'<tr><td colspan="9" style="text-align:center;">No data</td></tr>'}</tbody>
-    <tfoot><tr style="background:#e0f2fe;"><td colspan="6" style="font-weight:700;padding:7px 9px;">TOTAL KM</td><td style="text-align:right;font-weight:800;">${totalKm}</td><td colspan="2"></td></tr></tfoot>
+    <table><thead><tr><th>Claim No</th><th>Date</th><th>Engineer</th><th>From</th><th>To</th><th>Mode</th><th>KM</th><th>Rate/KM</th><th>Travel</th><th>Food</th><th>Other</th><th>Leg Total</th><th>Remarks</th></tr></thead>
+    <tbody>${legRows.join('')||'<tr><td colspan="13" style="text-align:center;">No data</td></tr>'}</tbody>
+    <tfoot><tr style="background:#e0f2fe;"><td colspan="6" style="font-weight:700;padding:7px 9px;">TOTAL</td><td style="text-align:right;font-weight:800;">${totalKm}</td><td></td><td style="text-align:right;font-weight:800;">${fmt(legTot.travel)}</td><td style="text-align:right;font-weight:800;">${fmt(legTot.food)}</td><td style="text-align:right;font-weight:800;">${fmt(legTot.other)}</td><td style="text-align:right;font-weight:800;">${fmt(legTot.total)}</td><td></td></tr></tfoot>
     </table>`);
 }
 
@@ -7050,9 +7081,8 @@ function exportConvRptExcel(){
     const legs=convClaimLegs(c);
     if(!legs.length){legRows.push({'Claim No':c.no,'Date':c.date,'Engineer':c.engineer,'From':'','To':'','Mode':'','KM':'','Rate/KM (₹)':'','Leg Amount (₹)':'','Note':'No itemized legs recorded'});return;}
     legs.forEach(l=>{
-      const km=parseFloat(l.km)||0,rate=parseFloat(l.rate)||0;
-      const amt=km>0&&rate>0?km*rate:rate;
-      legRows.push({'Claim No':c.no,'Date':legActualDate(c,l),'Engineer':c.engineer,'From':l.from||'','To':l.to||'','Mode':l.mode||'','KM':km||'','Rate/KM (₹)':rate?rate.toFixed(2):'','Leg Amount (₹)':amt.toFixed(2),'Status':c.status,'Approved By':c.approvedBy||''});
+      const a=convLegAmts(l);
+      legRows.push({'Claim No':c.no,'Date':legActualDate(c,l),'Engineer':c.engineer,'From':l.from||'','To':l.to||'','Mode':l.mode||'','KM':a.km||'','Rate/KM (₹)':a.rate?a.rate.toFixed(2):'','Travel (₹)':a.travel.toFixed(2),'Food (₹)':a.food.toFixed(2),'Other (₹)':a.other.toFixed(2),'Leg Total (₹)':a.total.toFixed(2),'Remarks':l.remarks||'','Status':c.status,'Approved By':c.approvedBy||''});
     });
   });
   xlsxExport([{name:'Conveyance Claims',rows},{name:'Travel Log (Audit)',rows:legRows}],'acenet_conv_report_'+today());
@@ -9063,10 +9093,16 @@ function confirmAddCallsToDraft(draftId){
   const newCalls=checked.map(cb=>D.svc_calls.find(c=>c.id===cb.dataset.id)).filter(Boolean);
   // Merge calls
   newCalls.forEach(c=>{
-    draft.travelAmt=(draft.travelAmt||0)+(parseFloat(c.convAmt)||0);
-    draft.foodAmt=(draft.foodAmt||0)+(parseFloat(c.convFood)||0);
-    draft.otherAmt=(draft.otherAmt||0)+(parseFloat(c.convOther)||0);
-    draft.totalAmt=(draft.totalAmt||0)+(parseFloat(c.convAmt)||0)+(parseFloat(c.convFood)||0)+(parseFloat(c.convOther)||0);
+    // Add every leg of the call (with its own food / other / remarks) and total them the same
+    // way "Generate from selected" does — previously only the first leg's details were counted.
+    const _legs=convItemsFromCall(c);
+    const _t=_legs.reduce((s,l)=>s+(parseFloat(l.amount)||0),0);
+    const _f=_legs.reduce((s,l)=>s+(parseFloat(l.food)||0),0);
+    const _o=_legs.reduce((s,l)=>s+(parseFloat(l.other)||0),0);
+    draft.travelAmt=(draft.travelAmt||0)+_t;
+    draft.foodAmt=(draft.foodAmt||0)+_f;
+    draft.otherAmt=(draft.otherAmt||0)+_o;
+    draft.totalAmt=(draft.totalAmt||0)+_t+_f+_o;
     const existing=(draft.callRefs||draft.callRef||'').split(',').map(r=>r.trim()).filter(Boolean);
     existing.push(c.no);
     draft.callRefs=existing.join(', ');
@@ -9074,7 +9110,7 @@ function confirmAddCallsToDraft(draftId){
     if(!draft.callIds)draft.callIds=[];
     draft.callIds.push(c.id);
     if(!draft.items)draft.items=[];
-    draft.items.push({callNo:c.no,customer:c.customer||'',mode:c.convMode||'Two-wheeler',from:c.convFrom||'',to:c.convTo||'',km:parseFloat(c.convKm)||0,rate:parseFloat(c.convRate)||0,amount:parseFloat(c.convAmt)||0});
+    _legs.forEach(l=>draft.items.push(l));
     if(draft.remarks) draft.remarks+=', '+c.no; else draft.remarks='Generated from: '+draft.callRefs;
   });
   g('addCallsModal').remove();
@@ -14250,6 +14286,14 @@ function updateConvSelSummary(){
   if(btn) btn.disabled=checked.length===0;
 }
 
+// The travel legs of one service call as conveyance-claim legs. Each leg keeps its own
+// Food/Allowance, Other expense and Remarks so Accounts and the reports can show exactly what
+// the engineer entered (not just the claim totals).
+function convItemsFromCall(c){
+  if(c.convRows&&c.convRows.length)return c.convRows.map(r=>({callNo:c.no,customer:c.customer||'',mode:r.mode||'Two-wheeler',from:r.from||'',to:r.to||'',km:parseFloat(r.km)||0,rate:parseFloat(r.rate)||0,amount:(parseFloat(r.amt)||parseFloat(r.travel)||0),food:parseFloat(r.food)||0,other:parseFloat(r.other)||0,remarks:r.remarks||''}));
+  return [{callNo:c.no,customer:c.customer||'',mode:c.convMode||'Two-wheeler',from:c.convFrom||'',to:c.convTo||'',km:parseFloat(c.convKm)||0,rate:parseFloat(c.convRate)||0,amount:parseFloat(c.convAmt)||0,food:parseFloat(c.convFood)||0,other:parseFloat(c.convOther)||0,remarks:c.convRemarks||''}];
+}
+
 function generateConvFromSelected(){
   const checked=[...document.querySelectorAll('.conv-call-chk:checked')];
   if(!checked.length){alert('Select at least one call or order');return;}
@@ -14261,10 +14305,7 @@ function generateConvFromSelected(){
   const calls=callIds.map(id=>D.svc_calls.find(c=>c.id===id)).filter(Boolean);
   const orders=orderIds.map(id=>(D.orders||[]).find(o=>o.id===id)).filter(Boolean);
 
-  const items=calls.flatMap(c=>{
-    if(c.convRows&&c.convRows.length)return c.convRows.map(r=>({callNo:c.no,customer:c.customer||'',mode:r.mode||'Two-wheeler',from:r.from||'',to:r.to||'',km:parseFloat(r.km)||0,rate:parseFloat(r.rate)||0,amount:(parseFloat(r.amt)||parseFloat(r.travel)||0)}));
-    return [{callNo:c.no,customer:c.customer||'',mode:c.convMode||'Two-wheeler',from:c.convFrom||'',to:c.convTo||'',km:parseFloat(c.convKm)||0,rate:parseFloat(c.convRate)||0,amount:parseFloat(c.convAmt)||0}];
-  }).concat(orders.flatMap(o=>(o.convLegs||[]).map(l=>({callNo:o.orderNo,customer:o.customer||'',mode:l.mode||'Two-wheeler',from:l.from||'',to:l.to||'',km:parseFloat(l.km)||0,rate:parseFloat(l.rate)||0,amount:(parseFloat(l.travel)||(parseFloat(l.km)||0)*(parseFloat(l.rate)||0))}))));
+  const items=calls.flatMap(c=>convItemsFromCall(c)).concat(orders.flatMap(o=>(o.convLegs||[]).map(l=>({callNo:o.orderNo,customer:o.customer||'',mode:l.mode||'Two-wheeler',from:l.from||'',to:l.to||'',km:parseFloat(l.km)||0,rate:parseFloat(l.rate)||0,amount:(parseFloat(l.travel)||(parseFloat(l.km)||0)*(parseFloat(l.rate)||0)),food:parseFloat(l.food)||0,other:parseFloat(l.other)||0,remarks:l.remarks||''}))));
 
   const travelTotal=items.reduce((a,i)=>a+i.amount,0);
   const foodTotal=calls.reduce((a,c)=>a+(c.convRows?.length?c.convRows.reduce((s,r)=>s+(parseFloat(r.food)||0),0):(parseFloat(c.convFood)||0)),0)
