@@ -3342,7 +3342,12 @@ function _initFirestore(){
                     'orders','svc_calls','svc_conveyance','svc_conv_advances',
                     'svc_incentives','mkt_sent_reports','users','messages','stock_items','stock_txns',
                     'salary_advances','hsn_learned_map','amc_contracts','fy_archives','doc_seq'];
+      const wasOpen = new Set((D.svc_incentives||[]).filter(e=>e.status!=='rejected').map(e=>e.id));
       keys.forEach(k => { if(remote[k] !== undefined) D[k] = remote[k]; });
+      if(D.currentUser?.role==='service'){
+        (D.svc_incentives||[]).filter(e=>e.status==='rejected'&&e.engineerName===D.currentUser.name&&wasOpen.has(e.id))
+          .forEach(e=>{try{showSuccessToast(`✖ ${e.no} rejected: ${e.rejectedReason||''}`,'var(--red)');}catch(_){}});
+      }
       // Keep our "last known synced state" current so the next saveData() call
       // compares this tab's edits against the freshest server data, not a
       // stale copy from whenever this tab first loaded.
@@ -11113,6 +11118,7 @@ function renderSvcIncentives(){
         </div>
         <div style="display:flex;flex-direction:column;align-items:flex-end;gap:5px;">
           <span class="${stClass}">${stLabel}</span>
+          ${e.status==='rejected'?`<div style="font-size:.9em;color:var(--red);font-weight:700;">Reason: ${esc(e.rejectedReason||'Rejected')}</div>`:''}
           <div style="font-family:'Sora',sans-serif;font-weight:800;font-size:.9em;color:${profColor};">P/L: ${fmt(e.profit)}</div>
           ${e.status==='approved'&&e.approvedAmt?`<div style="font-size:.9em;color:var(--green);font-weight:700;">Incentive: ${fmt(e.approvedAmt)}</div>`:''}
           <div style="display:flex;gap:4px;margin-top:2px;">
@@ -11129,7 +11135,7 @@ function renderSvcIncentives(){
           ${e.approvedAmt?`<div style="background:#f0fdf4;border-radius:8px;padding:7px 10px;"><div style="font-size:.67em;font-weight:700;color:#065f46;text-transform:uppercase;margin-bottom:2px;">Incentive</div><div style="font-weight:700;font-size:.9em;color:var(--green);">${fmt(e.approvedAmt)}</div></div>`:''}
         </div>
         ${e.approvedBy?`<div style="font-size:.98em;color:var(--green);margin-top:8px;"><i class="fas fa-check-circle"></i> Approved by ${esc(e.approvedBy)}</div>`:''}
-        ${e.rejectedReason?`<div style="font-size:.98em;color:var(--red);margin-top:8px;"><i class="fas fa-times-circle"></i> ${esc(e.rejectedReason)}</div>`:''}
+        ${e.rejectedReason?`<div style="font-size:.98em;color:var(--red);margin-top:8px;"><i class="fas fa-times-circle"></i> Rejected${e.rejectedBy?' by '+esc(e.rejectedBy):''}: ${esc(e.rejectedReason)}</div>`:''}
         ${e.purchaseEditedBy?`<div style="font-size:.87em;color:#7c3aed;margin-top:8px;"><i class="fas fa-pen-to-square"></i> Purchase amount corrected by ${esc(e.purchaseEditedBy)}</div>`:''}
       </div>
     </div>`;
@@ -11399,6 +11405,7 @@ function incAccCard(e,context){
         <button class="btn btn-outline btn-sm" style="border-color:#c4b5fd;color:#7c3aed;" onclick="editIncPurchaseAcc('${e.id}')"><i class="fas fa-pen-to-square"></i> Edit Purchase</button>
         <button class="btn btn-sm" style="background:var(--green);color:#fff;" onclick="acctApproveIncentive('${e.id}')" title="Approve directly from Accounts, without sending to Management"><i class="fas fa-check"></i> Approve</button>
         <button class="btn btn-sm" style="background:#7c3aed;color:#fff;" onclick="sendIncToMgmt('${e.id}')"><i class="fas fa-user-tie"></i> Send to Mgmt</button>
+        <button class="btn btn-danger btn-sm" onclick="rejectIncentive('${e.id}')"><i class="fas fa-times"></i> Reject</button>
       </div>
     </div>`;
   } else if(context==='approved'){
@@ -11433,7 +11440,7 @@ function incAccCard(e,context){
       ${e.approvedBy?`<div style="font-size:.87em;color:var(--green);margin-top:8px;"><i class="fas fa-check-circle"></i> Approved by ${esc(e.approvedBy)}${e.approvedByRole==='accounts'?' <span style="color:var(--ink3);font-weight:600;">(Accounts — Management not involved)</span>':''} — Incentive: ${fmt(e.approvedAmt)}</div>`:''}
       ${e.purchaseEditedBy?`<div style="font-size:.87em;color:#7c3aed;margin-top:8px;"><i class="fas fa-pen-to-square"></i> Purchase amount corrected by ${esc(e.purchaseEditedBy)}</div>`:''}
       ${e.settledBy?`<div style="font-size:.87em;color:var(--acc);margin-top:8px;"><i class="fas fa-wallet"></i> Settled by ${esc(e.settledBy)} on ${e.settledAt?e.settledAt.slice(0,10):''}</div>`:''}
-      ${e.rejectedReason?`<div style="font-size:.87em;color:var(--red);margin-top:8px;"><i class="fas fa-times-circle"></i> ${esc(e.rejectedReason)}</div>`:''}
+      ${e.rejectedReason?`<div style="font-size:.87em;color:var(--red);margin-top:8px;"><i class="fas fa-times-circle"></i> Rejected${e.rejectedBy?' by '+esc(e.rejectedBy):''}: ${esc(e.rejectedReason)}</div>`:''}
     </div>
   </div>`;
 }
@@ -11592,11 +11599,13 @@ function bulkSettleAllIncentives(){
 
 function rejectIncentive(id){
   const e=(D.svc_incentives||[]).find(x=>x.id===id);if(!e)return;
-  const reason=prompt('Reason for rejection (optional):');
-  e.status='rejected';e.rejectedReason=reason||'Rejected';e.rejectedAt=new Date().toISOString();e.rejectedBy=D.currentUser?.name||'';
+  const reason=prompt(`Reject ${e.no} (${e.engineerName})?\nReason (the engineer will see this):`);
+  if(reason===null) return; // Cancel pressed
+  e.status='rejected';e.rejectedReason=reason.trim()||'Rejected';e.rejectedAt=new Date().toISOString();e.rejectedBy=D.currentUser?.name||'';
   saveData();
   if(D.currentUser?.role==='management') renderMgmtView();
   else renderAccIncentives();
+  showSuccessToast(`${e.no} rejected`,'var(--red)');
 }
 
 // Management table: typing a % fills the ₹ amount; typing a ₹ amount fills the %.
