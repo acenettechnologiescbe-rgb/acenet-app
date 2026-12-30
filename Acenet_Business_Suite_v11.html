@@ -2155,7 +2155,7 @@ tbody tr:last-child td{border-bottom:none;}
     </div>
 
     <div style="font-size:.73em;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--ink3);margin-bottom:6px;">Order Items</div>
-    <div style="overflow-x:auto;"><table class="itbl"><thead><tr><th>#</th><th>Material / Part</th><th>HSN Code</th><th>Qty</th><th>Est. Rate (₹)</th><th>Purchase Value (₹) <span style="font-weight:400;color:var(--ink3);">— our cost</span></th><th>Est. Amount (₹)</th><th></th></tr></thead><tbody id="svOrdItemsBody"></tbody></table></div>
+    <div style="overflow-x:auto;"><table class="itbl"><thead><tr><th>#</th><th>Material / Part</th><th>HSN Code</th><th>Qty</th><th>Est. Rate (₹)</th><th>Purchase Value (₹) <span style="font-weight:400;color:var(--ink3);">— line total, our cost</span></th><th>Est. Amount (₹)</th><th></th></tr></thead><tbody id="svOrdItemsBody"></tbody></table></div>
     <button class="btn btn-outline btn-sm" onclick="addSvOrdItem()" style="margin-bottom:11px;"><i class="fas fa-plus" style="color:var(--orange)"></i> Add Item</button>
     <div class="tot-bar" id="svOrdTotBar" style="background:linear-gradient(135deg,var(--orange),#c2410c);">
       <div class="tb-item" id="svOrdGSTRow" style="display:none;"><div class="tbl">GST @18%</div><div class="tbv" id="svOrdGSTAmt">₹0</div></div>
@@ -4708,8 +4708,8 @@ function applyIncFromOrder(){
   if(g('incCust'))g('incCust').value=ord.customer||'';
   if(g('incProduct'))g('incProduct').value=ord.items?.map(it=>it.material||it.name||'Item').join(', ')||'';
   if(g('incRef'))g('incRef').value=ord.orderNo||'';
-  if(g('incSaleAmt'))g('incSaleAmt').value=(ord.total||0).toFixed(2);
-  if(g('incPurchaseAmt'))g('incPurchaseAmt').value=(ord.purchaseTotal||0).toFixed(2);
+  if(g('incSaleAmt'))g('incSaleAmt').value=(ord.items||[]).reduce((s,it)=>s+(it.amount||0),0).toFixed(2);
+  if(g('incPurchaseAmt'))g('incPurchaseAmt').value=(parseFloat(ord.purchaseVal)||0).toFixed(2);
   if(typeof calcIncProfit==='function')calcIncProfit();
   closeModal('incOrdPickModal');
   showSuccessToast('✓ Form filled from '+ord.orderNo,'#7c3aed');
@@ -9984,7 +9984,7 @@ function addSvOrdItem(data){
     <td><div class="combo" style="min-width:110px;"><input type="text" class="sohsn" list="dl-svhsn-${n}" placeholder="Auto…" style="width:100px;" onchange="learnSvOrdHsn(${n})" autocomplete="off"><i class="fas fa-chevron-down carr"></i></div><datalist id="dl-svhsn-${n}"></datalist></td>
     <td><input type="number" class="soq" value="1" style="width:65px;" oninput="recalcSvOrd()"></td>
     <td><input type="number" class="sor" value="0" step="0.01" style="width:90px;" oninput="recalcSvOrd()"></td>
-    <td><input type="number" class="sopv" value="0" step="0.01" style="width:100px;" oninput="recalcSvOrd()" title="Our cost for this item — feeds the Purchase Value / Margin above, does not affect the customer's sale amount"></td>
+    <td><input type="number" class="sopv" value="0" step="0.01" style="width:100px;" oninput="recalcSvOrd()" placeholder="Line total" title="TOTAL cost for this line (unit price × Qty) — feeds the Purchase Value / Margin above, does not affect the customer's sale amount"></td>
     <td class="soa amt" style="color:var(--orange);">₹0</td>
     <td><button class="btn btn-ghost btn-icon" onclick="removeSvOrdItem(${n})"><i class="fas fa-times" style="color:var(--red)"></i></button></td>`;
   g('svOrdItemsBody').appendChild(tr);
@@ -10032,7 +10032,7 @@ function recalcSvOrd(){
 function sendSvcOrderToAccounts(){
   const ordNo=g('svOrdNo').value.trim(),date=g('svOrdDate').value,cust=g('svOrdCust').value.trim(),notes=g('svOrdNotes').value.trim();
   const supplier=(g('svOrdSupplier')?.value||'').trim();
-  const purchaseVal=parseFloat(g('svOrdPurchaseVal')?.value)||0;
+  let purchaseVal=parseFloat(g('svOrdPurchaseVal')?.value)||0;
   const editId=g('svOrdEditId')?.value||'';
   const stockOnly=g('svOrdStockOnly')?.checked||false;
   if(!date||!cust){alert('Fill date and customer');return;}
@@ -10046,6 +10046,8 @@ function sendSvcOrderToAccounts(){
     items.push({material:m,qty,rate,amount:qty*rate,purchaseVal,hsn});
   });
   if(!items.length){alert('Add at least one item');return;}
+  const extraPurchase=fixUnitPurchaseLines(items);
+  if(extraPurchase)purchaseVal=Math.round((purchaseVal+extraPurchase)*100)/100;
   const baseTotal=items.reduce((a,x)=>a+x.amount,0);
   const gstType=g('svOrdGST')?.value||'none';
   const total=gstType==='exclusive'?baseTotal*(1+GST_R):baseTotal;
@@ -10764,9 +10766,35 @@ function generateDocPrint(){
   showSuccessToast('✓ '+(type==='quotation'?'Quotation':'Purchase Order')+' '+meta.ref+' generated!','#0e7490');
 }
 
+// Purchase (₹) on an order line is the TOTAL cost for that line (all units).
+// This catches a single-unit price typed there when Qty is more than 1, shows it
+// to the user, and on OK multiplies it by Qty. Returns the extra amount added.
+function fixUnitPurchaseLines(items){
+  const bad=(items||[]).filter(it=>{
+    const q=parseFloat(it.qty)||0,rt=parseFloat(it.rate)||0,pv=parseFloat(it.purchaseVal)||0;
+    return q>1&&rt>0&&pv>0&&pv<=rt*1.1&&pv/q<rt*0.5;
+  });
+  if(!bad.length)return 0;
+  const list=bad.map(it=>'• '+String(it.material||it.name||'Item').slice(0,50)+'\n   Entered ₹'+it.purchaseVal+'  →  ₹'+it.purchaseVal+' × '+it.qty+' = ₹'+(it.purchaseVal*it.qty).toFixed(2)).join('\n');
+  if(!confirm('These lines seem to have the price of ONE unit in Purchase (₹):\n\n'+list+'\n\nOK = multiply by Qty (correct the purchase value)\nCancel = keep as entered'))return 0;
+  let extra=0;
+  bad.forEach(it=>{
+    const total=Math.round(it.purchaseVal*it.qty*100)/100;
+    extra+=total-it.purchaseVal;
+    it.purchaseVal=total;
+  });
+  return Math.round(extra*100)/100;
+}
+
 function addOrderToIncentiveManually(ordId){
   const o=(D.orders||[]).find(x=>x.id===ordId);if(!o)return;
   if(o.addedToIncentive){showSuccessToast('Already added to Incentive ('+(o.incentiveRef||'')+')','#7c3aed');return;}
+  const extra=fixUnitPurchaseLines(o.items);
+  if(extra){
+    o.purchaseVal=Math.round(((parseFloat(o.purchaseVal)||0)+extra)*100)/100;
+    repairOrderMargins();
+    saveData();renderSvcOrders();renderAccOrders();
+  }
   showConfirm({
     icon:'ci-send',iconClass:'fa-gift',
     title:'Add this order to Incentive?',
